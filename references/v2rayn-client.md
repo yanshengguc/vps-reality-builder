@@ -85,6 +85,8 @@ foreach ($u in @("https://www.baidu.com","https://www.qq.com","https://www.taoba
 
 必须先**完全退出 v2rayN**,否则它退出时会把内存里的配置写回。
 
+⚠️ `RoutingIndexId` 与 `RoutingItem.IsActive` 是两份记录、可能不同步:2026-12-15 实测 db 里 `IsActive=1`(绕过大陆)但 `guiNConfig.json` 的 `RoutingIndexId` 是空字符串 `""`。**以 `RoutingIndexId` 为准**,为空时启动不加载任何预设(等价全局)。两步都要改。
+
 ```python
 import sqlite3, json
 
@@ -117,11 +119,23 @@ cur.execute("SELECT Id, Remarks, RuleNum, IsActive FROM RoutingItem ORDER BY Sor
 
 `guiNDB.db` 的 `RoutingItem.RuleSet` 是一个 JSON 字符串数组,字段:`Id / OutboundTag / Domain / Ip / Port / Network / Process / Enabled / Remarks`。
 
-## 头号坑:DNS 查询全走代理 → 分流失效
+## 从节点库读节点参数(换 IP 后重生成链接)
+
+`ProfileItem` 表:`Remarks / Address / Port / ConfigType / Sni / PublicKey / ShortId / Fingerprint / Network / StreamSecurity / Id / Flow`
+
+- **`ConfigType=5` 是 VLESS**(别按网上旧枚举表猜;2026-11-18 实测三台 Reality 节点都是 5)
+- **`Id` 列常为空**——UUID 读不到时去服务器读 `/usr/local/etc/xray/config.json` 的 `settings.clients[0].id`
+- `MuxEnabled=None` = 未启用 Mux
+
+## DNS 解析到海外:先确认是不是全局模式
 
 **症状**:国内站比国外还慢。实测 baidu 2109ms,google 765ms。
 
-**诊断三步**:
+**先看路由预设**——这个现象只在 **全局模式** 下必然发生(2026-10-30 实测)。2026-12-15 切到「绕过大陆」后同一个坑自己消失了:运行时规则里 `geoip:cn → direct` 排在 `inboundTag: dns-module → proxy` **之前**,发往 `119.29.29.29` 的 DNS 查询命中 `geoip:cn` 走直连,解析结果回到 `183.2.172.177`(国内 IP),baidu 延迟 2109ms → 136ms。
+
+**所以顺序是**:① 看是不是绕过大陆 → 是就跳过这节;② 是全局模式先切绕过大陆再测;③ 切完还慢再往下查。
+
+**诊断三步**(确认真的解析到了海外):
 
 1. 查国内域名解析结果是不是海外 IP
 
@@ -152,16 +166,18 @@ dig +short www.baidu.com @119.29.29.29
 { "inboundTag": ["dns-module"], "outboundTag": "proxy" }
 ```
 
-Xray 的 DNS 模块**所有查询都经代理发出**,包括发给国内 DNS(119.29.29.29)的查询。腾讯/阿里 DNS 按来源 IP 返回就近节点,于是国内域名被解析成海外 CDN → `geoip:cn` 匹配不上 → 又绕回代理。**分流规则存在,但被 DNS 化解了。**
+Xray 的 DNS 模块查询都经代理发出,包括发给国内 DNS(119.29.29.29)的查询。腾讯/阿里 DNS 按来源 IP 返回就近节点,于是国内域名被解析成海外 CDN → `geoip:cn` 匹配不上 → 又绕回代理。
 
-注意:这条是 v2rayN **硬编码**的,不在 `RoutingItem.RuleSet` 里,加 IP 规则改不动它。
+**但这条只在全局模式下生效**:规则是顺序匹配的,绕过大陆模式下 `geoip:cn → direct` 排在它前面,`119.29.29.29` 的查询先命中 `geoip:cn` 走直连,轮不到 dns-module 那条。
 
-**已验证无效的思路**(别重复踩):
+注意:这条是 v2rayN **硬编码**的,不在 `RoutingItem.RuleSet` 里,加 IP 规则改不动它;但换成绕过大陆,RuleSet 自带的 `geoip:cn → direct` 就能把它挡住。
+
+**已验证无效的思路**(全局模式下,别重复踩):
 
 - 给 `119.29.29.29` 加 `/32` 路由指向物理网卡 → 无效,DNS 查询是 xray 内部路由进 proxy 出站,不走系统路由表
-- 在 RuleSet 里加 `Ip: ["119.29.29.29"] → direct` → 无效,同一条查询先命中硬编码的 dns-module 规则
+- 在 RuleSet 里加 `Ip: ["119.29.29.29"] → direct` → 全局模式下无效
 
-**可行方向**:
+**可行方向**(只对"已经是绕过大陆还不正常"的情况):
 
 | 方案 | 做法 | 说明 |
 |---|---|---|
@@ -171,13 +187,24 @@ Xray 的 DNS 模块**所有查询都经代理发出**,包括发给国内 DNS(119
 
 **判定 DNS 是否修好**,就看一条:国内域名解析出的是不是国内 IP。
 
+## TUN 开着时本地测试全部失真
+
+2026-12-15 实测:TUN 开着时本地用 Python socket 测任何 IP:端口都返回 **12~16ms OPEN**,连随机端口 12345 都是 OPEN——虚拟网卡(xray_tun)直接应答了所有连接,包根本没到目标。
+
+**所以判断节点是否被封,不能在 TUN 开着的本机测。** 可用手段:
+
+- 从境外服务器反测(`/dev/tcp` 或 nc):境外全通 → 不是 IP 级封锁
+- 本地 SSH 22 端口:能登进去 → IP 没进黑名单
+- 用户手机 4G 浏览器打开 `https://<IP>`:看到证书错误 / 跳转 = 443 通;一直转圈 = 被阻
+- v2rayN 面板 TCPing:2026-11-18 实测 AWS 正常时能出数、被封时全体 -1,可信(前提:存在一个正常节点作对照,否则无法区分"工具失效"和"全体被封")
+
 ## TUN 连带影响清单
 
 | 项 | 现状 | 影响 |
 |---|---|---|
 | `RouteExcludeAddress` | 默认 null,Docker 网段会自动排除(实测只排 `172.18.0.0/30`) | 新建的 compose 网络(172.19.x+)可能被 TUN 劫持,容器连不上时先查这条 |
 | UDP 135/137-139/5353 | 被 block | 局域网投屏、共享打印机、NetBIOS 互传失效 |
-| UDP 443 | 被 block(`XudpProxyUDP443: reject`) | QUIC/HTTP3 被拒,Google/ChatGPT 首屏多一个 RTT |
+| UDP 443 | 被 block。**路由预设 RuleSet 里有一条「阻断udp443」(`Port 443/udp → block`),排在所有规则最前,会覆盖 `Mux4RayItem.XudpProxyUDP443: allow`** | QUIC/HTTP3 被拒,首屏多一个 RTT;要放行得删 RuleSet 那条 |
 | MTU 9000 | xray TUN 默认 | 正常,xray 会按出站 MTU 重切,不用改 |
 | `::/0 → TUN` | EnableIPv6Address=false 时的黑洞路由 | 物理网卡无公网 IPv6 时无影响,有 IPv6 的环境要注意 |
 

@@ -123,6 +123,7 @@ WS + TLS 节点(Cloady)的验证不同:域名可解析后,对 WS 路径发 HTTPS
 | 检查 | 方法 | 读法 |
 |---|---|---|
 | 本地端口矩阵 | 连 22/443/旧端口 + 几个随机端口 | **全 Timeout(静默丢包)= IP 级黑名单**;部分 RST = 端口关闭,机器活着 |
+| **22 通但 443 断** | SSH 能进 + 境外测 443 可连 + 本地客户端 TCPing 全 -1 | **端口级封锁**(2026-11-18 Azure 韩国+日本同天中招,存活 20 天 / 6 天);换 IP 即可,服务端零改动 |
 | 境外回连 | `check-host.net/check-tcp?host=<ip>:443`(API 见 troubleshooting 四) | 境外全通 + 本地全断 = **IP 被墙**,服务器无辜 |
 | 路由 | `tracert -d <ip>` | 能到云厂商骨干(如 Azure `51.10.x.x`)却到不了目标端口 = 定向丢包,不是出口拥堵 |
 
@@ -169,9 +170,9 @@ Get-NetTCPConnection -OwningProcess $xid |
 
 只有代理服务器 IP = 全局;出现国内 IP = 分流生效。
 
-### 头号坑:DNS 查询全走代理
+### DNS 解析到海外:先看是不是全局模式
 
-运行时配置末条 `{ "inboundTag": ["dns-module"], "outboundTag": "proxy" }` 是硬编码的,DNS 查询全部从境外发出,国内域名被解析成海外 CDN。**加 IP 规则、加 /32 路由都改不动它**,只能换 sing-box 核心或自定义 DNS 带 ECS。
+根因是运行时配置末条 `{ "inboundTag": ["dns-module"], "outboundTag": "proxy" }`,**但这条坑只在全局模式下踩得到**。2026-12-15 实测:切到「绕过大陆」后,规则里 `geoip:cn → direct` 排在前面,119.29.29.29 的查询命中它走直连,国内域名回归国内 IP(baidu 2109ms → 136ms)。**先确认路由预设,别急着换核心。**
 
 ### 提权限制(AI 必读)
 
